@@ -213,24 +213,26 @@ jobs:
         if: steps.hours.outputs.deploy == 'true'
         run: |
           set -euo pipefail
-          # The host script, one line per SSM command. Built with jq so the
-          # quoting stays plain shell. Only --format with Id/Image fields is
-          # used on docker inspect (never the env block).
-          HOST_SCRIPT=$(cat <<'SCRIPT'
+          # The host script, one line per SSM command, written to a file and
+          # turned into the SSM parameters with jq (no hand escaping). Only
+          # --format with Id/Image fields is used on docker inspect (never env).
+          cat > host.sh <<'SCRIPT'
           set -eux
           cd /opt/frappe
-          IMG=$(docker compose config --images | grep -v -E 'mariadb|redis' | head -1)
+          IMGS=$(docker compose config --images | grep -v -E 'mariadb|redis' | sort -u)
+          if [ "$(echo "$IMGS" | grep -c .)" -ne 1 ]; then echo "DEPLOY STOPPED: expected one app image, found: $IMGS"; exit 1; fi
+          IMG=$IMGS
           REPO=${IMG%:*}
           LIVE=$(docker image inspect --format '{{.Id}}' "$IMG" 2>/dev/null || true)
           if [ -n "$LIVE" ]; then docker tag "$IMG" "$REPO:rollback-$(date -u +%Y%m%d%H%M)"; fi
           INUSE=$(docker ps -q | xargs -r docker container inspect --format '{{.Image}}' | sort -u)
-          OLD=$(docker images --format '{{.Tag}} {{.Repository}}' "$REPO" | grep '^rollback-' | sort -r | tail -n +3 | awk '{print $2":"$1}')
+          OLD=$(docker images --format '{{.Tag}} {{.Repository}}' "$REPO" | grep '^rollback-' | awk '{n=$1; sub(/.*[^0-9]/,"",n); print n, $2":"$1}' | sort -r | tail -n +3 | awk '{print $2}')
           LOCAL=$(docker images --format '{{.Repository}}:{{.Tag}}' | grep -E -- '-local$' || true)
-          for t in $OLD $LOCAL; do id=$(docker image inspect --format '{{.Id}}' "$t"); if echo "$INUSE" | grep -q "$id"; then echo "keep $t (in use)"; else docker rmi "$t" || true; fi; done
+          for t in $OLD $LOCAL; do id=$(docker image inspect --format '{{.Id}}' "$t" 2>/dev/null) || continue; if echo "$INUSE" | grep -q "$id"; then echo "keep $t (in use)"; else docker rmi "$t" || true; fi; done
           docker image prune -f
-          FREE_GB=$(df -BG --output=avail / | tail -1 | tr -dc 0-9)
-          echo "free disk: ${FREE_GB}G"
-          if [ "$FREE_GB" -lt 5 ]; then echo "DEPLOY STOPPED: only ${FREE_GB}G free on /, a new image needs about 3.5G (need 5G). Nothing was pulled or restarted."; exit 1; fi
+          FREE_KB=$(df -k --output=avail / | tail -1 | tr -dc 0-9)
+          echo "free disk: $(( ${FREE_KB:-0} / 1048576 ))G"
+          if [ "${FREE_KB:-0}" -lt 5242880 ]; then echo "DEPLOY STOPPED: under 5G free on /, a new image needs about 3.5G. Nothing was pulled or restarted."; exit 1; fi
           docker compose pull
           SERVICES=$(docker compose config --services | grep -v -E '^db$' | tr '\n' ' ')
           echo "deploying: $SERVICES"
@@ -238,12 +240,10 @@ jobs:
           docker compose ps
           docker image prune -f
           SCRIPT
-          )
-          PARAMS=$(printf '%s\n' "$HOST_SCRIPT" | sed 's/^          //' | jq -R . | jq -s '{commands: .}')
+          PARAMS=$(jq -R . host.sh | jq -s '{commands: ., executionTimeout: ["1200"]}')
           cmd_id=$(aws ssm send-command \
             --instance-ids "${PORTAL_INSTANCE_ID}" \
             --document-name "AWS-RunShellScript" \
-            --timeout-seconds 1200 \
             --comment "GHA deploy: kiluth_portal latest (run ${{ github.run_id }})" \
             --parameters "$PARAMS" \
             --query 'Command.CommandId' \
