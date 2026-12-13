@@ -219,7 +219,7 @@ jobs:
           cat > host.sh <<'SCRIPT'
           set -eux
           cd /opt/frappe
-          IMGS=$(docker compose config --images | grep -v -E 'mariadb|redis' | sort -u)
+          IMGS=$(docker compose config --images | grep -E '^ghcr\.io/kiluth/erpnext:' | sort -u)   # app image only (caddy, mariadb, redis are not ours)
           if [ "$(echo "$IMGS" | grep -c .)" -ne 1 ]; then echo "DEPLOY STOPPED: expected one app image, found: $IMGS"; exit 1; fi
           IMG=$IMGS
           REPO=${IMG%:*}
